@@ -1,0 +1,31 @@
+{
+  "name": "yap-roam",
+  "version": "1.0.0",
+  "description": "100% offline voice dictation and audio transcription inside Roam Research blocks with local Custom Words and graph page-title spelling. No API key or cloud upload.",
+  "main": "extension.js",
+  "type": "module",
+  "license": "MIT",
+  "author": "O-mega Enterprise, Inc. (Yap)",
+  "homepage": "https://yapapp.cc/download?utm_source=roam-depot&utm_medium=plugin&utm_campaign=yap-roam",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/founden-bot/yap-roam.git"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node test.mjs"
+  },
+  "devDependencies": {
+    "@huggingface/transformers": "4.3.0",
+    "esbuild": "0.25.0"
+  },
+  "overrides": {
+    "@huggingface/transformers": {
+      "onnxruntime-node": "file:vendor/not-needed",
+      "onnxruntime-web": "file:vendor/not-needed",
+      "sharp": "file:vendor/not-needed",
+      "@huggingface/jinja": "file:vendor/not-needed",
+      "@huggingface/tokenizers": "file:vendor/not-needed"
+    }
+  }
+}
