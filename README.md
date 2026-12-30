@@ -37,3 +37,11 @@ Built by [Yap](https://yapapp.cc/download?utm_source=roam-depot&utm_medium=plugi
 ## License
 
 MIT License (c) 2026 O-mega Enterprise, Inc. Support: `hello@yapapp.cc`.
+
+## Official Storefronts & Browser Add-ons
+
+- **Mac & Windows Desktop App + 2027 Custom Words Starter Kit (itch.io):** https://yapdictation.itch.io/yap-offline-dictation
+- **Firefox Voice Typing Add-on (Free, 100% local):** https://addons.mozilla.org/en-US/firefox/addon/yap-voice-typing-dictation/
+- **Firefox Audio to Text Add-on (Free, first 60 min/file local):** https://addons.mozilla.org/en-US/firefox/addon/audio-to-text-by-yap/
+- **ONLYOFFICE Desktop & Docs Plugin (100% local):** https://founden-bot.github.io/yap-onlyoffice/
+- **Yap Pro ($49 first year, $69/yr after, or $99 Lifetime):** https://yapapp.cc/pricing
