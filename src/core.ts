@@ -20,8 +20,10 @@ export {
   getPlansUrl,
 } from "./shared/account";
 export type { CustomWord, SavedText, YapAccount } from "./shared/types";
+export type { SpeechProgress } from "./shared/speech-engine";
 
-import { formatTimestamp, normalizeTexts, normalizeWords } from "./shared/text-processing";
+import { formatTimestamp, normalizeTexts, normalizeWords, smartSpace } from "./shared/text-processing";
+import type { SpeechProgress } from "./shared/speech-engine";
 import type { CustomWord, SavedText } from "./shared/types";
 
 export const ROAM_LINKS = {
@@ -31,15 +33,71 @@ export const ROAM_LINKS = {
   audioToText: "https://yapapp.cc/audio-to-text?utm_source=roam-depot&utm_medium=plugin&utm_campaign=yap-roam",
 } as const;
 
+export const ROAM_DEFAULT_SETTINGS: Readonly<Record<string, string | boolean>> = {
+  language: "en",
+  modelTier: "base",
+  autoPunctuate: true,
+  removeFillers: true,
+  spokenPunctuation: false,
+  useVaultWords: true,
+  autoWikilinkVaultTitles: false,
+  includeTimestamps: true,
+  customWords: "",
+  savedTexts: "",
+};
+
 /**
- * Parses multiline Custom Words lines:
+ * Merges newly dictated text onto existing block text without duplicating the dictated text.
+ * smartSpace() already returns the text with any needed leading space.
+ */
+export function mergeBlockText(existing: string, dictated: string): string {
+  if (!dictated) return existing;
+  if (!existing) return dictated;
+  return `${existing}${smartSpace(existing.slice(-1), dictated)}`;
+}
+
+/**
+ * Validates that a Roam pull result actually returned a readable :block/string before merging.
+ * Returns null if the block could not be read, so callers abort rather than overwriting existing content.
+ */
+export function resolveBlockInsertText(
+  pulled: Record<string, unknown> | null | undefined,
+  dictated: string
+): string | null {
+  if (!pulled || typeof pulled[":block/string"] !== "string") return null;
+  return mergeBlockText(pulled[":block/string"], dictated);
+}
+
+/**
+ * Formats progress updates from LocalSpeechEngine.
+ * chunkIndex from transcribeInSegments is already 1-based, so never add 1 again.
+ */
+export function formatSpeechProgress(p: SpeechProgress): string {
+  if (p.stage === "wasm") return "Yap: Preparing local speech runtime...";
+  if (p.stage === "model") {
+    const mb = p.loadedBytes ? ` (${Math.round(p.loadedBytes / 1_048_576)} MB)` : "";
+    return p.saved ? `Yap: Loading cached speech model${mb}...` : `Yap: Downloading local speech model once${mb}...`;
+  }
+  if (p.stage === "warming") return "Yap: Warming up local speech model...";
+  if (p.stage === "transcribing") {
+    if (p.chunkCount && p.chunkCount > 1 && typeof p.chunkIndex === "number" && p.chunkIndex >= 1) {
+      const current = Math.min(Math.max(1, Math.floor(p.chunkIndex)), p.chunkCount);
+      return `Yap: Transcribing locally (${current}/${p.chunkCount})...`;
+    }
+    return "Yap: Transcribing locally...";
+  }
+  return "Yap: Ready";
+}
+
+/**
+ * Parses Custom Words lines (newline-separated or semicolon-separated):
  *   PostgreSQL = post gres, postgres
  *   HIPAA = hippa
  *   Zettelkasten
  */
 export function parseCustomWordsText(raw: string): CustomWord[] {
   const entries: CustomWord[] = [];
-  for (const line of String(raw ?? "").split(/\r?\n/)) {
+  for (const line of String(raw ?? "").split(/\r?\n|;/)) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith("#")) continue;
     const eq = trimmed.indexOf("=");
@@ -59,12 +117,12 @@ export function parseCustomWordsText(raw: string): CustomWord[] {
 }
 
 /**
- * Parses multiline voice templates:
+ * Parses voice templates (newline-separated or semicolon-separated):
  *   meeting template => ## Notes | - Action items:
  */
 export function parseSavedTextsText(raw: string): SavedText[] {
   const items: SavedText[] = [];
-  for (const line of String(raw ?? "").split(/\r?\n/)) {
+  for (const line of String(raw ?? "").split(/\r?\n|;/)) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith("#")) continue;
     const sep = trimmed.indexOf("=>");
@@ -96,22 +154,17 @@ export function buildDesktopCustomWordsJson(words: CustomWord[]): string {
 
 /**
  * Formats transcribed audio segments as Roam child blocks.
+ * Never appends promotional or upgrade links into the user's graph.
  */
 export function formatRoamSegments(
   segments: Array<{ startSec: number; text: string }>,
-  includeTimestamps: boolean,
-  truncatedAtMinutes?: number | null
+  includeTimestamps: boolean
 ): string[] {
   const blocks: string[] = [];
   for (const seg of segments) {
     const clean = seg.text.trim();
     if (!clean) continue;
     blocks.push(includeTimestamps ? `**[${formatTimestamp(seg.startSec)}]** ${clean}` : clean);
-  }
-  if (truncatedAtMinutes) {
-    blocks.push(
-      `Stopped at ${truncatedAtMinutes} minutes (free limit). [Upgrade to Yap Pro](${ROAM_LINKS.pricing}) ($49 first year or $99 one-time lifetime) and run 'Yap: Connect Yap Pro Account' to transcribe recordings up to 4 hours locally.`
-    );
   }
   return blocks;
 }

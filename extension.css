@@ -82,6 +82,18 @@
   font-size: 13px;
 }
 
+.yap-roam-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border: 1px solid #d1d5db;
+  border-radius: 8px;
+  font-size: 13px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  line-height: 1.5;
+  resize: vertical;
+}
+
 .yap-roam-actions {
   display: flex;
   flex-wrap: wrap;

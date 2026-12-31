@@ -1,21 +1,23 @@
 import { decodeAudioToMono16k, startMicRecording, type MicRecordingSession } from "./shared/audio";
-import { LocalSpeechEngine, type SpeechProgress } from "./shared/speech-engine";
-import { FREE_LIMITS, PRO_LIMITS, type ModelTier, type YapAccount } from "./shared/types";
+import { hasGraphicsChip, LocalSpeechEngine } from "./shared/speech-engine";
+import { FREE_LIMITS, PRO_LIMITS, type CustomWord, type ModelTier, type SavedText, type YapAccount } from "./shared/types";
 import {
   applyWikilinks,
   buildDesktopCustomWordsJson,
   extractRoamPageTitles,
   extractVaultWords,
   formatRoamSegments,
+  formatSpeechProgress,
   hasActivePro,
   isFreeTrial,
   parseCustomWordsText,
   parseSavedTextsText,
   polish,
   refreshAccount,
+  resolveBlockInsertText,
+  ROAM_DEFAULT_SETTINGS,
   ROAM_LINKS,
   sendSignInCode,
-  smartSpace,
   verifySignInCode,
   writeMine,
 } from "./core";
@@ -43,6 +45,9 @@ interface RoamAlphaAPI {
   data?: {
     pull?: (selector: string, eid: [string, string]) => Record<string, unknown> | null;
   };
+  util?: {
+    dateToPageUid?: (date: Date) => string;
+  };
   q?: (query: string) => unknown;
   updateBlock?: (opts: { block: { uid: string; string: string } }) => Promise<void> | void;
   createBlock?: (opts: {
@@ -58,6 +63,7 @@ declare global {
 }
 
 const STORAGE_ACCOUNT_KEY = "yap_roam_account";
+const STORAGE_LAST_TRANSCRIPT_KEY = "yap_roam_last_transcript";
 const DB_NAME = "yap_roam_cache";
 const DB_STORE = "binaries";
 const TOPBAR_BTN_ID = "yap-roam-topbar-btn";
@@ -67,20 +73,41 @@ const MODAL_ID = "yap-roam-modal";
 const COMMAND_LABELS = {
   dictate: "Yap: Start or Stop Offline Voice Dictation",
   transcribe: "Yap: Transcribe Audio or Video File Offline",
+  recover: "Yap: Recover Last Transcript",
   addWord: "Yap: Add Selected Text to Custom Words",
   exportWords: "Yap: Export Custom Words (custom-words.json)",
-  account: "Yap: Connect Yap Pro Account",
+  account: "Yap: Connect or Sign Out of Yap Pro Account",
 } as const;
 
-type RunState = "idle" | "recording" | "transcribing" | "preparing";
+type RunState = "idle" | "starting" | "recording" | "transcribing";
+
+interface PostProcessContext {
+  language: string;
+  applyCommands: boolean;
+  removeFillers: boolean;
+  autoPunctuate: boolean;
+  autoWikilink: boolean;
+  words: CustomWord[];
+  texts: SavedText[];
+  pageTitles: string[];
+  vaultLimit: number;
+}
 
 let apiRef: RoamExtensionAPI | null = null;
+let loaded = false;
+let loadGeneration = 0;
 let state: RunState = "idle";
+let cancelPendingMic = false;
 let recording: MicRecordingSession | null = null;
 let targetBlockUid: string | null = null;
+let lastTranscript: string | null = null;
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 let topbarEl: HTMLElement | null = null;
 let keydownHandler: ((e: KeyboardEvent) => void) | null = null;
+
+function isCurrent(gen: number): boolean {
+  return loaded && gen === loadGeneration;
+}
 
 function openCacheDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -125,6 +152,7 @@ async function writeIdbWasm(filename: string, bytes: ArrayBuffer): Promise<void>
 
 function loadStoredAccount(): YapAccount | null {
   try {
+    if (typeof localStorage === "undefined") return null;
     const raw = localStorage.getItem(STORAGE_ACCOUNT_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as YapAccount;
@@ -136,11 +164,35 @@ function loadStoredAccount(): YapAccount | null {
 
 function saveStoredAccount(account: YapAccount | null): void {
   try {
+    if (typeof localStorage === "undefined") return;
     if (!account) localStorage.removeItem(STORAGE_ACCOUNT_KEY);
     else localStorage.setItem(STORAGE_ACCOUNT_KEY, JSON.stringify(account));
   } catch {
     // Ignore storage errors.
   }
+}
+
+function rememberLastTranscript(text: string): void {
+  lastTranscript = text;
+  try {
+    if (typeof sessionStorage !== "undefined") {
+      sessionStorage.setItem(STORAGE_LAST_TRANSCRIPT_KEY, text);
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+function readLastTranscript(): string | null {
+  if (lastTranscript) return lastTranscript;
+  try {
+    if (typeof sessionStorage !== "undefined") {
+      return sessionStorage.getItem(STORAGE_LAST_TRANSCRIPT_KEY);
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+  return null;
 }
 
 async function httpPost(url: string, body: Record<string, unknown>, token?: string) {
@@ -164,6 +216,7 @@ async function httpPost(url: string, body: Record<string, unknown>, token?: stri
 let engine: LocalSpeechEngine | null = null;
 
 function getEngine(): LocalSpeechEngine {
+  if (!loaded) throw new Error("Plugin unloaded.");
   if (!engine) {
     engine = new LocalSpeechEngine({
       readCachedWasm: readIdbWasm,
@@ -194,8 +247,20 @@ function getModelTier(): ModelTier {
   return "base";
 }
 
+async function resolveModelTier(gen: number): Promise<ModelTier> {
+  const requested = getModelTier();
+  if (requested !== "best") return requested;
+  const supported = await hasGraphicsChip();
+  if (!isCurrent(gen)) return "base";
+  if (!supported) {
+    showToast("Yap: WebGPU shader-f16 is not available on this device; using the 77 MB base model instead.");
+    return "base";
+  }
+  return "best";
+}
+
 function showToast(message: string, persistent = false): void {
-  if (typeof document === "undefined") return;
+  if (!loaded || typeof document === "undefined") return;
   let el = document.getElementById(TOAST_ID);
   if (!el) {
     el = document.createElement("div");
@@ -226,11 +291,11 @@ function hideToast(): void {
 function updateTopbarButton(): void {
   if (!topbarEl) return;
   topbarEl.classList.toggle("yap-roam-btn--recording", state === "recording");
-  topbarEl.classList.toggle("yap-roam-btn--busy", state === "transcribing" || state === "preparing");
+  topbarEl.classList.toggle("yap-roam-btn--busy", state === "transcribing" || state === "starting");
   const label =
     state === "recording"
       ? "Stop"
-      : state === "transcribing" || state === "preparing"
+      : state === "transcribing" || state === "starting"
         ? "Yap..."
         : "Yap";
   topbarEl.textContent = label;
@@ -238,22 +303,6 @@ function updateTopbarButton(): void {
     "aria-label",
     state === "recording" ? "Stop Yap offline dictation" : "Start Yap offline voice dictation"
   );
-}
-
-function formatProgressMessage(p: SpeechProgress): string {
-  if (p.stage === "wasm") return "Yap: Preparing local speech runtime...";
-  if (p.stage === "model") {
-    const mb = p.loadedBytes ? ` (${Math.round(p.loadedBytes / 1_048_576)} MB)` : "";
-    return p.saved ? `Yap: Loading cached speech model${mb}...` : `Yap: Downloading local speech model once${mb}...`;
-  }
-  if (p.stage === "warming") return "Yap: Warming up local speech model...";
-  if (p.stage === "transcribing") {
-    if (p.chunkCount && p.chunkCount > 1 && p.chunkIndex !== undefined) {
-      return `Yap: Transcribing locally (${p.chunkIndex + 1}/${p.chunkCount})...`;
-    }
-    return "Yap: Transcribing locally...";
-  }
-  return "Yap: Ready";
 }
 
 function getRoamTitles(): string[] {
@@ -265,47 +314,253 @@ function getRoamTitles(): string[] {
   }
 }
 
-function applyPostProcessing(rawText: string, pro: boolean): string {
+function buildPostProcessContext(pro: boolean): PostProcessContext {
   const limits = pro ? PRO_LIMITS : FREE_LIMITS;
   const customWords = parseCustomWordsText(settingStr("customWords", "")).slice(0, limits.words);
   const savedTexts = parseSavedTextsText(settingStr("savedTexts", "")).slice(0, limits.savedTexts);
-  const pageTitles = settingBool("useVaultWords", true) ? getRoamTitles() : [];
-  const vaultWords = extractVaultWords(pageTitles, [], limits.vaultWords);
+  const needTitles = settingBool("useVaultWords", true) || settingBool("autoWikilinkVaultTitles", false);
+  const pageTitles = needTitles ? getRoamTitles() : [];
+  const vaultWords = settingBool("useVaultWords", true)
+    ? extractVaultWords(pageTitles, [], limits.vaultWords)
+    : [];
 
-  let out = polish(rawText, {
+  return {
     language: settingStr("language", "en"),
     applyCommands: settingBool("spokenPunctuation", false),
     removeFillers: settingBool("removeFillers", true),
     autoPunctuate: settingBool("autoPunctuate", true),
+    autoWikilink: settingBool("autoWikilinkVaultTitles", false),
+    words: [...customWords, ...vaultWords],
+    texts: savedTexts,
+    pageTitles,
+    vaultLimit: limits.vaultWords,
+  };
+}
+
+function applyPostProcessing(rawText: string, ctx: PostProcessContext): string {
+  let out = polish(rawText, {
+    language: ctx.language,
+    applyCommands: ctx.applyCommands,
+    removeFillers: ctx.removeFillers,
+    autoPunctuate: ctx.autoPunctuate,
   });
-  out = writeMine(out, { words: [...customWords, ...vaultWords], texts: savedTexts });
-  if (settingBool("autoWikilinkVaultTitles", false) && pageTitles.length > 0) {
-    out = applyWikilinks(out, pageTitles.slice(0, limits.vaultWords));
+  out = writeMine(out, { words: ctx.words, texts: ctx.texts });
+  if (ctx.autoWikilink && ctx.pageTitles.length > 0) {
+    out = applyWikilinks(out, ctx.pageTitles.slice(0, ctx.vaultLimit));
   }
   return out.trim();
 }
 
-async function insertTextIntoBlock(uid: string | null, text: string): Promise<boolean> {
-  if (!text) return false;
-  const roam = window.roamAlphaAPI;
-  const blockUid = uid ?? roam?.ui?.getFocusedBlock?.()?.["block-uid"] ?? null;
-  if (blockUid && roam?.updateBlock) {
-    const pulled = roam.data?.pull?.("[:block/string]", [":block/uid", blockUid]);
-    const existing = typeof pulled?.[":block/string"] === "string" ? (pulled[":block/string"] as string) : "";
-    const merged = existing ? `${existing}${smartSpace(existing, text)}${text}` : text;
-    await roam.updateBlock({ block: { uid: blockUid, string: merged } });
-    return true;
+function getTodayDailyNoteUid(): string | null {
+  try {
+    const roam = window.roamAlphaAPI;
+    if (!roam?.util?.dateToPageUid) return null;
+    const uid = roam.util.dateToPageUid(new Date());
+    if (!uid) return null;
+    const pulled = roam.data?.pull?.("[:node/title]", [":block/uid", uid]);
+    return typeof pulled?.[":node/title"] === "string" ? uid : null;
+  } catch {
+    return null;
   }
-  if (navigator.clipboard?.writeText) {
-    await navigator.clipboard.writeText(text);
-    return false;
+}
+
+async function copyToClipboardSafe(text: string): Promise<boolean> {
+  try {
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Clipboard write can fail when tab loses focus or permissions are denied.
   }
   return false;
 }
 
+function closeModal(): void {
+  if (typeof document !== "undefined") {
+    document.getElementById(MODAL_ID)?.remove();
+  }
+}
+
+function openRecoveryModal(text: string, reason: string): void {
+  if (!loaded || typeof document === "undefined") return;
+  closeModal();
+
+  const overlay = document.createElement("div");
+  overlay.id = MODAL_ID;
+  overlay.className = "yap-roam-modal-backdrop";
+
+  const card = document.createElement("div");
+  card.className = "yap-roam-modal";
+
+  const heading = document.createElement("h3");
+  heading.textContent = "Recover Offline Transcript";
+  card.appendChild(heading);
+
+  const note = document.createElement("p");
+  note.textContent = reason;
+  card.appendChild(note);
+
+  const area = document.createElement("textarea");
+  area.className = "yap-roam-textarea";
+  area.readOnly = true;
+  area.rows = 8;
+  area.value = text;
+  card.appendChild(area);
+
+  const feedback = document.createElement("p");
+  feedback.className = "yap-roam-feedback";
+  card.appendChild(feedback);
+
+  const actions = document.createElement("div");
+  actions.className = "yap-roam-actions";
+
+  const copyBtn = document.createElement("button");
+  copyBtn.type = "button";
+  copyBtn.className = "yap-roam-btn-primary";
+  copyBtn.textContent = "Copy transcript";
+  copyBtn.onclick = async () => {
+    const ok = await copyToClipboardSafe(text);
+    if (ok) {
+      feedback.textContent = "Copied to clipboard.";
+    } else {
+      area.focus();
+      area.select();
+      feedback.textContent = "Transcript selected. Press Cmd/Ctrl+C to copy.";
+    }
+  };
+  actions.appendChild(copyBtn);
+
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "yap-roam-btn-secondary";
+  closeBtn.textContent = "Close";
+  closeBtn.onclick = closeModal;
+  actions.appendChild(closeBtn);
+
+  card.appendChild(actions);
+  overlay.appendChild(card);
+  overlay.onclick = (e) => {
+    if (e.target === overlay) closeModal();
+  };
+  document.body.appendChild(overlay);
+}
+
+type DeliveryOutcome = "block" | "daily-note" | "clipboard" | "recovery";
+
+async function deliverDictationText(uid: string | null, text: string, gen: number): Promise<DeliveryOutcome> {
+  rememberLastTranscript(text);
+  if (!isCurrent(gen)) return "recovery";
+
+  const roam = window.roamAlphaAPI;
+  const blockUid = uid ?? roam?.ui?.getFocusedBlock?.()?.["block-uid"] ?? null;
+  let blockReadFailed = false;
+
+  if (blockUid && roam?.updateBlock) {
+    let pulled: Record<string, unknown> | null | undefined = null;
+    try {
+      pulled = roam.data?.pull?.("[:block/string]", [":block/uid", blockUid]);
+    } catch {
+      pulled = null;
+    }
+    const merged = resolveBlockInsertText(pulled, text);
+    if (merged === null) {
+      // Abort block write instead of overwriting unreadable block text.
+      blockReadFailed = true;
+    } else {
+      try {
+        await roam.updateBlock({ block: { uid: blockUid, string: merged } });
+        return "block";
+      } catch {
+        blockReadFailed = true;
+      }
+    }
+  }
+
+  if (!isCurrent(gen)) return "recovery";
+
+  // Fallback 1: append to today's Daily Note if available.
+  const dailyUid = getTodayDailyNoteUid();
+  if (dailyUid && roam?.createBlock) {
+    try {
+      await roam.createBlock({
+        location: { "parent-uid": dailyUid, order: "last" },
+        block: { string: text },
+      });
+      return "daily-note";
+    } catch {
+      // Fall through to clipboard and recovery modal.
+    }
+  }
+
+  if (!isCurrent(gen)) return "recovery";
+
+  // Fallback 2: clipboard.
+  if (await copyToClipboardSafe(text)) {
+    return "clipboard";
+  }
+
+  // Fallback 3: show recovery modal with selectable text so nothing is lost.
+  const reason = blockReadFailed
+    ? "Could not safely read or update the target block, and clipboard access was unavailable. Your transcript is preserved below."
+    : "No focused block was found and clipboard access was unavailable. Your transcript is preserved below.";
+  openRecoveryModal(text, reason);
+  return "recovery";
+}
+
+async function deliverFileBlocks(focusedUid: string | null, blocks: string[], gen: number): Promise<DeliveryOutcome> {
+  const joined = blocks.join("\n");
+  rememberLastTranscript(joined);
+  if (!isCurrent(gen)) return "recovery";
+
+  const roam = window.roamAlphaAPI;
+  const parentUid = focusedUid ?? getTodayDailyNoteUid();
+  if (parentUid && roam?.createBlock) {
+    let createdCount = 0;
+    try {
+      for (const blockText of blocks) {
+        if (!isCurrent(gen)) return "recovery";
+        await roam.createBlock({
+          location: { "parent-uid": parentUid, order: "last" },
+          block: { string: blockText },
+        });
+        createdCount++;
+      }
+      return focusedUid ? "block" : "daily-note";
+    } catch {
+      const remaining = blocks.slice(createdCount).join("\n");
+      rememberLastTranscript(remaining || joined);
+      if (await copyToClipboardSafe(remaining || joined)) return "clipboard";
+      openRecoveryModal(
+        remaining || joined,
+        "Block creation stopped partway through and clipboard access was unavailable. The remaining transcript is preserved below."
+      );
+      return "recovery";
+    }
+  }
+
+  if (!isCurrent(gen)) return "recovery";
+  if (await copyToClipboardSafe(joined)) return "clipboard";
+
+  openRecoveryModal(
+    joined,
+    "No target block was available and clipboard access failed. Your transcript is preserved below."
+  );
+  return "recovery";
+}
+
 async function toggleDictation(): Promise<void> {
-  if (state === "transcribing" || state === "preparing") {
+  if (!loaded) return;
+  const gen = loadGeneration;
+
+  if (state === "transcribing") {
     showToast("Yap is still transcribing your previous recording locally.");
+    return;
+  }
+
+  if (state === "starting") {
+    cancelPendingMic = true;
+    showToast("Yap: Cancelling recording...");
     return;
   }
 
@@ -318,44 +573,82 @@ async function toggleDictation(): Promise<void> {
 
     try {
       const finished = await session.stop();
+      if (!isCurrent(gen)) return;
       if (!finished || finished.pcm.length === 0) {
         showToast("Yap: No speech detected.");
         return;
       }
       const account = loadStoredAccount();
       const pro = hasActivePro(account);
+      const tier = await resolveModelTier(gen);
+      if (!isCurrent(gen)) return;
+      const ctx = buildPostProcessContext(pro);
       const result = await getEngine().transcribe(
         finished.pcm,
-        settingStr("language", "en"),
-        getModelTier(),
-        (p) => showToast(formatProgressMessage(p), true)
+        ctx.language,
+        tier,
+        (p) => {
+          if (isCurrent(gen)) showToast(formatSpeechProgress(p), true);
+        }
       );
-      const finalText = applyPostProcessing(result.text, pro);
+      if (!isCurrent(gen)) return;
+      const finalText = applyPostProcessing(result.text, ctx);
       if (!finalText) {
         showToast("Yap: Nothing recognized.");
         return;
       }
-      const inserted = await insertTextIntoBlock(targetBlockUid, finalText);
-      showToast(inserted ? "Yap: Inserted offline dictation." : "Yap: Copied dictation to clipboard.");
+      const outcome = await deliverDictationText(targetBlockUid, finalText, gen);
+      if (!isCurrent(gen)) return;
+      if (outcome === "block") {
+        showToast("Yap: Inserted offline dictation.");
+      } else if (outcome === "daily-note") {
+        showToast("Yap: Saved offline dictation to today's Daily Note (original block left untouched).");
+      } else if (outcome === "clipboard") {
+        showToast("Yap: Copied offline dictation to clipboard (also kept in Recover Last Transcript).");
+      } else {
+        showToast("Yap: Opened transcript recovery window so your dictation is not lost.");
+      }
     } catch (err) {
+      if (!isCurrent(gen)) return;
       const msg = err instanceof Error ? err.message : "Offline dictation failed.";
       showToast(`Yap: ${msg}`);
     } finally {
-      state = "idle";
-      targetBlockUid = null;
-      updateTopbarButton();
+      if (isCurrent(gen)) {
+        state = "idle";
+        targetBlockUid = null;
+        updateTopbarButton();
+      }
     }
     return;
   }
 
+  targetBlockUid = window.roamAlphaAPI?.ui?.getFocusedBlock?.()?.["block-uid"] ?? null;
+  state = "starting";
+  cancelPendingMic = false;
+  updateTopbarButton();
+  showToast("Yap: Requesting microphone access on device...", true);
+
   try {
-    targetBlockUid = window.roamAlphaAPI?.ui?.getFocusedBlock?.()?.["block-uid"] ?? null;
+    const session = await startMicRecording();
+    if (!isCurrent(gen) || cancelPendingMic) {
+      session.cancel();
+      if (isCurrent(gen)) {
+        state = "idle";
+        cancelPendingMic = false;
+        targetBlockUid = null;
+        updateTopbarButton();
+        showToast("Yap: Recording cancelled.");
+      }
+      return;
+    }
+    recording = session;
     state = "recording";
     updateTopbarButton();
     showToast("Yap: Listening on device... Click Yap again or press Alt+Shift+Y to finish.", true);
-    recording = await startMicRecording();
   } catch (err) {
+    if (!isCurrent(gen)) return;
     state = "idle";
+    cancelPendingMic = false;
     recording = null;
     targetBlockUid = null;
     updateTopbarButton();
@@ -365,15 +658,18 @@ async function toggleDictation(): Promise<void> {
 }
 
 async function transcribeAudioFile(): Promise<void> {
+  if (!loaded) return;
   if (state !== "idle") {
     showToast("Yap is busy. Finish the active dictation first.");
     return;
   }
+  const gen = loadGeneration;
   const focusedUid = window.roamAlphaAPI?.ui?.getFocusedBlock?.()?.["block-uid"] ?? null;
   const input = document.createElement("input");
   input.type = "file";
   input.accept = "audio/*,video/*,.m4a,.mp3,.wav,.ogg,.webm,.flac,.aac,.mp4,.mov";
   input.onchange = async () => {
+    if (!isCurrent(gen)) return;
     const file = input.files?.[0];
     if (!file) return;
     state = "transcribing";
@@ -384,53 +680,70 @@ async function transcribeAudioFile(): Promise<void> {
       const account = loadStoredAccount();
       const pro = hasActivePro(account);
       const maxMinutes = pro ? PRO_LIMITS.audioMinutes : FREE_LIMITS.audioMinutes;
+      const tier = await resolveModelTier(gen);
+      if (!isCurrent(gen)) return;
       const buf = await file.arrayBuffer();
+      if (!isCurrent(gen)) return;
       const pcm = await decodeAudioToMono16k(buf);
+      if (!isCurrent(gen)) return;
+      const ctx = buildPostProcessContext(pro);
       const { segments, truncated } = await getEngine().transcribeInSegments(
         pcm,
-        settingStr("language", "en"),
-        getModelTier(),
+        ctx.language,
+        tier,
         maxMinutes * 60,
-        (p) => showToast(formatProgressMessage(p), true)
+        (p) => {
+          if (isCurrent(gen)) showToast(formatSpeechProgress(p), true);
+        }
       );
+      if (!isCurrent(gen)) return;
 
       const processed = segments.map((s) => ({
         startSec: s.startSec,
-        text: applyPostProcessing(s.text, pro),
+        text: applyPostProcessing(s.text, ctx),
       }));
-      const blocks = formatRoamSegments(
-        processed,
-        settingBool("includeTimestamps", true),
-        truncated ? maxMinutes : null
-      );
+      const blocks = formatRoamSegments(processed, settingBool("includeTimestamps", true));
 
       if (blocks.length === 0) {
         showToast("Yap: No speech found in recording.");
         return;
       }
 
-      const roam = window.roamAlphaAPI;
-      if (focusedUid && roam?.createBlock) {
-        for (const blockText of blocks) {
-          await roam.createBlock({
-            location: { "parent-uid": focusedUid, order: "last" },
-            block: { string: blockText },
-          });
-        }
-        showToast(`Yap: Added ${blocks.length} transcribed blocks offline.`);
-      } else if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(blocks.join("\n"));
-        showToast(`Yap: Copied ${blocks.length} transcribed lines to clipboard.`);
+      const outcome = await deliverFileBlocks(focusedUid, blocks, gen);
+      if (!isCurrent(gen)) return;
+      const limitNote = truncated
+        ? ` Stopped at the ${maxMinutes}-minute free limit (connect Yap Pro for up to 4 hours).`
+        : "";
+      if (outcome === "block") {
+        showToast(`Yap: Added ${blocks.length} transcribed blocks offline.${limitNote}`);
+      } else if (outcome === "daily-note") {
+        showToast(`Yap: Added ${blocks.length} transcribed blocks to today's Daily Note.${limitNote}`);
+      } else if (outcome === "clipboard") {
+        showToast(`Yap: Copied ${blocks.length} transcribed lines to clipboard.${limitNote}`);
+      } else {
+        showToast(`Yap: Opened transcript recovery window (${blocks.length} lines).${limitNote}`);
       }
     } catch (err) {
+      if (!isCurrent(gen)) return;
       const msg = err instanceof Error ? err.message : "Could not transcribe audio file.";
       showToast(`Yap: ${msg}`);
     } finally {
-      state = "idle";
-      updateTopbarButton();
+      if (isCurrent(gen)) {
+        state = "idle";
+        updateTopbarButton();
+      }
     }
   };
   input.click();
+}
+
+function recoverLastTranscriptCommand(): void {
+  const saved = readLastTranscript();
+  if (!saved) {
+    showToast("Yap: No recent transcript available to recover in this session.");
+    return;
+  }
+  openRecoveryModal(saved, "Your most recent offline transcript from this session:");
 }
 
 async function addSelectedCustomWord(): Promise<void> {
@@ -441,7 +754,7 @@ async function addSelectedCustomWord(): Promise<void> {
   }
   const existing = settingStr("customWords", "");
   const lines = existing
-    .split(/\r?\n/)
+    .split(/\r?\n|;/)
     .map((l) => l.trim())
     .filter(Boolean);
   if (!lines.some((l) => l.split("=")[0].trim().toLowerCase() === selection.toLowerCase())) {
@@ -466,15 +779,68 @@ function exportCustomWordsJson(): void {
   showToast(`Yap: Exported ${words.length} Custom Words to custom-words.json.`);
 }
 
-function closeAccountModal(): void {
-  if (typeof document !== "undefined") {
-    document.getElementById(MODAL_ID)?.remove();
-  }
+function openListEditorModal(settingKey: "customWords" | "savedTexts", title: string, helpText: string, placeholder: string): void {
+  if (!loaded || typeof document === "undefined") return;
+  closeModal();
+
+  const overlay = document.createElement("div");
+  overlay.id = MODAL_ID;
+  overlay.className = "yap-roam-modal-backdrop";
+
+  const card = document.createElement("div");
+  card.className = "yap-roam-modal";
+
+  const heading = document.createElement("h3");
+  heading.textContent = title;
+  card.appendChild(heading);
+
+  const note = document.createElement("p");
+  note.textContent = helpText;
+  card.appendChild(note);
+
+  const area = document.createElement("textarea");
+  area.className = "yap-roam-textarea";
+  area.rows = 8;
+  area.placeholder = placeholder;
+  area.value = settingStr(settingKey, "");
+  card.appendChild(area);
+
+  const actions = document.createElement("div");
+  actions.className = "yap-roam-actions";
+
+  const saveBtn = document.createElement("button");
+  saveBtn.type = "button";
+  saveBtn.className = "yap-roam-btn-primary";
+  saveBtn.textContent = "Save";
+  saveBtn.onclick = async () => {
+    await apiRef?.settings.set(settingKey, area.value);
+    closeModal();
+    const count =
+      settingKey === "customWords"
+        ? parseCustomWordsText(area.value).length
+        : parseSavedTextsText(area.value).length;
+    showToast(`Yap: Saved ${count} ${settingKey === "customWords" ? "Custom Words" : "voice templates"}.`);
+  };
+  actions.appendChild(saveBtn);
+
+  const cancelBtn = document.createElement("button");
+  cancelBtn.type = "button";
+  cancelBtn.className = "yap-roam-btn-secondary";
+  cancelBtn.textContent = "Cancel";
+  cancelBtn.onclick = closeModal;
+  actions.appendChild(cancelBtn);
+
+  card.appendChild(actions);
+  overlay.appendChild(card);
+  overlay.onclick = (e) => {
+    if (e.target === overlay) closeModal();
+  };
+  document.body.appendChild(overlay);
 }
 
 function openAccountModal(): void {
-  if (typeof document === "undefined") return;
-  closeAccountModal();
+  if (!loaded || typeof document === "undefined") return;
+  closeModal();
 
   const overlay = document.createElement("div");
   overlay.id = MODAL_ID;
@@ -487,22 +853,28 @@ function openAccountModal(): void {
   heading.textContent = "Yap Pro Account & Offline Desktop App";
   card.appendChild(heading);
 
-  const account = loadStoredAccount();
   const statusLine = document.createElement("p");
-  if (hasActivePro(account)) {
-    const label = isFreeTrial(account) ? "Active free trial" : "Active Yap Pro";
-    statusLine.textContent = `${label} (${account?.email ?? ""}). Up to 1,000 Custom Words and 4-hour audio transcription unlocked.`;
-  } else {
-    statusLine.textContent =
-      "Free inside Roam (up to 60 min/file and 5 Custom Words). Sign in with your Yap account to unlock Pro limits, or get Yap for Mac & Windows ($49 first year or $99 one-time lifetime).";
-  }
+  const refreshStatusLine = () => {
+    const acct = loadStoredAccount();
+    if (hasActivePro(acct)) {
+      const label = isFreeTrial(acct) ? "Active free trial" : "Active Yap Pro";
+      statusLine.textContent = `${label} (${acct?.email ?? ""}). Up to 1,000 Custom Words and 4-hour audio transcription unlocked.`;
+    } else if (acct) {
+      statusLine.textContent = `Signed in as ${acct.email} (free tier). Start a 10-day free trial or get Lifetime Pro below, or sign out.`;
+    } else {
+      statusLine.textContent =
+        "Free inside Roam (up to 60 min/file and 5 Custom Words). Sign in with your Yap account to unlock Pro limits, or get Yap for Mac & Windows ($49 first year or $99 one-time lifetime).";
+    }
+  };
+  refreshStatusLine();
   card.appendChild(statusLine);
 
+  const storedInitial = loadStoredAccount();
   const emailInput = document.createElement("input");
   emailInput.type = "email";
   emailInput.placeholder = "you@example.com";
   emailInput.className = "yap-roam-input";
-  emailInput.value = account?.email ?? "";
+  emailInput.value = storedInitial?.email ?? "";
   card.appendChild(emailInput);
 
   const codeInput = document.createElement("input");
@@ -553,6 +925,8 @@ function openAccountModal(): void {
     try {
       const res = await verifySignInCode(email, code, httpPost);
       saveStoredAccount(res.account);
+      refreshStatusLine();
+      signOutBtn.style.display = "";
       feedback.textContent = hasActivePro(res.account)
         ? "Connected! Yap Pro limits are now active."
         : "Signed in. Start a 10-day free trial or get Lifetime Pro via the link below.";
@@ -562,11 +936,26 @@ function openAccountModal(): void {
   };
   actions.appendChild(verifyBtn);
 
+  const signOutBtn = document.createElement("button");
+  signOutBtn.type = "button";
+  signOutBtn.className = "yap-roam-btn-secondary";
+  signOutBtn.textContent = "Sign out";
+  signOutBtn.style.display = storedInitial ? "" : "none";
+  signOutBtn.onclick = () => {
+    saveStoredAccount(null);
+    emailInput.value = "";
+    codeInput.value = "";
+    signOutBtn.style.display = "none";
+    refreshStatusLine();
+    feedback.textContent = "Signed out. Stored account token removed from this browser.";
+  };
+  actions.appendChild(signOutBtn);
+
   const closeBtn = document.createElement("button");
   closeBtn.type = "button";
   closeBtn.className = "yap-roam-btn-secondary";
   closeBtn.textContent = "Close";
-  closeBtn.onclick = closeAccountModal;
+  closeBtn.onclick = closeModal;
   actions.appendChild(closeBtn);
 
   card.appendChild(actions);
@@ -589,7 +978,7 @@ function openAccountModal(): void {
   card.appendChild(linksRow);
   overlay.appendChild(card);
   overlay.onclick = (e) => {
-    if (e.target === overlay) closeAccountModal();
+    if (e.target === overlay) closeModal();
   };
   document.body.appendChild(overlay);
 }
@@ -612,6 +1001,14 @@ function mountTopbarButton(): void {
   topbar.appendChild(btn);
 }
 
+function ensureDefaultSettings(extensionAPI: RoamExtensionAPI): void {
+  for (const [key, defaultValue] of Object.entries(ROAM_DEFAULT_SETTINGS)) {
+    if (extensionAPI.settings.get(key) === undefined) {
+      void extensionAPI.settings.set(key, defaultValue);
+    }
+  }
+}
+
 function registerSettings(extensionAPI: RoamExtensionAPI): void {
   extensionAPI.settings.panel.create({
     tabTitle: "Yap Offline Dictation",
@@ -625,7 +1022,7 @@ function registerSettings(extensionAPI: RoamExtensionAPI): void {
       {
         id: "modelTier",
         name: "Local speech model",
-        description: "base (77 MB, fast CPU default), tiny (41 MB, lightest), or best (564 MB, WebGPU Whisper large-v3-turbo).",
+        description: "base (77 MB, fast CPU default), tiny (41 MB, lightest), or best (564 MB, WebGPU Whisper large-v3-turbo; automatically falls back to base if WebGPU shader-f16 is unavailable).",
         action: { type: "select", items: ["base", "tiny", "best"] },
       },
       {
@@ -665,23 +1062,50 @@ function registerSettings(extensionAPI: RoamExtensionAPI): void {
         action: { type: "switch" },
       },
       {
-        id: "customWords",
+        id: "customWordsEditor",
         name: "Custom Words (one per line)",
-        description: "Format: Spelling = heard variation 1, variation 2 (e.g. PostgreSQL = post gres). Free: 5; Yap Pro: 1,000.",
-        action: { type: "input", placeholder: "PostgreSQL = post gres" },
+        description: "Open the multiline editor. Format: Spelling = heard variation 1, variation 2. Free: 5; Yap Pro: 1,000.",
+        action: {
+          type: "button",
+          content: "Edit Custom Words",
+          onClick: () =>
+            openListEditorModal(
+              "customWords",
+              "Custom Words",
+              "One entry per line. Format: Spelling = heard variation 1, variation 2 (Free: 5; Yap Pro: 1,000).",
+              "PostgreSQL = post gres, postgres\nHIPAA = hippa\nZettelkasten"
+            ),
+        },
       },
       {
-        id: "savedTexts",
+        id: "savedTextsEditor",
         name: "Voice templates (one per line)",
-        description: "Format: phrase => inserted text (e.g. daily standup => Yesterday / Today / Blockers).",
-        action: { type: "input", placeholder: "standup => Yesterday / Today" },
+        description: "Open the multiline editor. Format: spoken phrase => inserted text.",
+        action: {
+          type: "button",
+          content: "Edit Voice Templates",
+          onClick: () =>
+            openListEditorModal(
+              "savedTexts",
+              "Voice Templates",
+              "One entry per line. Format: spoken phrase => inserted text (use \\n for line breaks).",
+              "daily standup => Yesterday / Today / Blockers"
+            ),
+        },
       },
     ],
   });
 }
 
 function onload({ extensionAPI }: { extensionAPI: RoamExtensionAPI }): void {
+  loadGeneration++;
+  loaded = true;
+  cancelPendingMic = false;
+  state = "idle";
+  targetBlockUid = null;
   apiRef = extensionAPI;
+
+  ensureDefaultSettings(extensionAPI);
   registerSettings(extensionAPI);
 
   extensionAPI.ui.commandPalette.addCommand({
@@ -691,6 +1115,10 @@ function onload({ extensionAPI }: { extensionAPI: RoamExtensionAPI }): void {
   extensionAPI.ui.commandPalette.addCommand({
     label: COMMAND_LABELS.transcribe,
     callback: () => transcribeAudioFile(),
+  });
+  extensionAPI.ui.commandPalette.addCommand({
+    label: COMMAND_LABELS.recover,
+    callback: () => recoverLastTranscriptCommand(),
   });
   extensionAPI.ui.commandPalette.addCommand({
     label: COMMAND_LABELS.addWord,
@@ -709,6 +1137,7 @@ function onload({ extensionAPI }: { extensionAPI: RoamExtensionAPI }): void {
 
   if (typeof window !== "undefined") {
     keydownHandler = (e: KeyboardEvent) => {
+      if (e.repeat) return;
       if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && e.code === "KeyY") {
         e.preventDefault();
         void toggleDictation();
@@ -717,17 +1146,24 @@ function onload({ extensionAPI }: { extensionAPI: RoamExtensionAPI }): void {
     window.addEventListener("keydown", keydownHandler);
   }
 
+  const gen = loadGeneration;
   const stored = loadStoredAccount();
   if (stored && Date.now() >= (stored.checkAgainAt ?? 0)) {
     void refreshAccount(stored, httpPost)
       .then((fresh) => {
-        if (fresh) saveStoredAccount(fresh);
+        if (isCurrent(gen) && fresh && loadStoredAccount()?.token === stored.token) {
+          saveStoredAccount(fresh);
+        }
       })
       .catch(() => undefined);
   }
 }
 
 function onunload(): void {
+  loadGeneration++;
+  loaded = false;
+  cancelPendingMic = true;
+
   if (recording) {
     recording.cancel();
     recording = null;
@@ -759,7 +1195,7 @@ function onunload(): void {
   if (typeof document !== "undefined") {
     document.getElementById(TOPBAR_BTN_ID)?.remove();
   }
-  closeAccountModal();
+  closeModal();
   hideToast();
 }
 
