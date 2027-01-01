@@ -4,6 +4,8 @@ Dictate notes and transcribe audio or video recordings directly into your Roam R
 
 Built by [Yap](https://yapapp.cc/download?utm_source=roam-depot&utm_medium=plugin&utm_campaign=yap-roam) (O-mega Enterprise, Inc.).
 
+**Now live in Roam Depot:** Open **Settings -> Roam Depot** inside Roam Research and search **Yap: Offline Voice Dictation** for 1-click install. For system-wide offline dictation into Word, Outlook, Slack, terminals, and every app on Mac, Windows, iPhone, and Android, see [Yap Desktop & Mobile](https://yapapp.cc/download?utm_source=roam-depot&utm_medium=plugin&utm_campaign=yap-roam) ([Privacy & Confidential Work](https://yapapp.cc/confidential-dictation?utm_source=roam-depot&utm_medium=plugin&utm_campaign=yap-roam)).
+
 ## What It Does
 
 - **On-Device Voice Dictation:** Click the **Yap** button in the Roam topbar, press `Alt+Shift+Y`, or run **Yap: Start or Stop Offline Voice Dictation** from the Command Palette. After the first-use runtime and model cache locally, all speech recognition runs offline inside a local browser Web Worker via Whisper (WebAssembly / WebGPU) and inserts directly into your focused Roam block.
