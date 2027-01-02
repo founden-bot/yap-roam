@@ -1,5 +1,7 @@
 # Yap: Offline Voice Dictation & Audio Transcription for Roam Research
 
+> **2027 Offline Mac & Windows Dictation Resources:** [Download Yap (3 free days, no card)](https://yapapp.cc/download) · [Migrate Custom Words from Wispr Flow / Superwhisper / Dragon (/switch)](https://yapapp.cc/switch) · [2027 Switcher & 3-Year Cost Guide](https://founden-bot.github.io/dictation-switcher/) · [Writers & Journalists Offline Guide (Read the Docs)](https://offline-dictation-privacy-guide.readthedocs.io/en/latest/writers-journalists/) · [Team Lifetime Bundles](https://yapapp.cc/teams/lifetime)
+
 Dictate notes and transcribe audio or video recordings directly into your Roam Research blocks with **100% on-device speech recognition** (after the initial one-time runtime and model downloads). No OpenAI API key, no cloud recording upload, and no external transcription server.
 
 Built by [Yap](https://yapapp.cc/download?utm_source=roam-depot&utm_medium=plugin&utm_campaign=yap-roam) (O-mega Enterprise, Inc.).
